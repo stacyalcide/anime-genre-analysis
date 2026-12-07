@@ -1,0 +1,13 @@
+# rating.csv is ~107 MB, and GitHub blocks files over 100 MB, so raw data stays local
+data/raw/
+
+# Virtual environment
+.venv/
+
+# Python / Quarto clutter
+__pycache__/
+.ipynb_checkpoints/
+.quarto/
+analysis_files/
+.DS_Store
+.vscode/

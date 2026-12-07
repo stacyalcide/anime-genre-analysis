@@ -1,0 +1,552 @@
+---
+title: "Popular vs. Well-Liked: Anime Genres on MyAnimeList"
+author: "Stacy Alcide"
+format:
+  html:
+    toc: true
+    code-fold: true
+    code-summary: "Show code"
+    embed-resources: true
+jupyter: python3
+---
+
+## Executive summary
+
+This project asks whether the most popular anime genres are also the best-rated, using
+MyAnimeList data on about 12,000 titles and 7.8 million user ratings. After cleaning and
+reshaping the data, I compared 42 genres by audience size and average rating. **The answer
+is no: popularity and rating are essentially unrelated**, and several smaller genres are
+rated far higher than the mainstream ones.
+
+**Key findings**
+
+- **Popular ≠ loved:** Only Drama is in both the top 10 by members and the top 10 by rating.
+  Comedy has the most members (100M+) but ranks #32 of 42 for rating.
+- **No relationship:** The rank correlation between audience size and rating is 0.05.
+- **Niche but loved:** Twelve genres have below-median audiences and above-median ratings,
+  led by Thriller (8.38, the highest of any genre), Police, Josei, and Samurai.
+- **Robust result:** 11 of the 12 hold when using the site's own rating instead of user
+  ratings.
+
+
+## Research questions
+
+Main question: Are the most popular anime genres also the best-rated, and which
+genres are niche but loved?
+
+1. **Q1:** Which genres have the largest audiences, and which have the highest ratings?
+2. **Q2:** Do popularity and rating move together across genres?
+3. **Q3:** Which genres are niche but loved (small audience, high rating)?
+4. **Q4:** Do the niche-but-loved results hold when we use the site's rating instead of user ratings?
+
+**Why it matters:** For streaming services, studios, and marketers, a genre with a
+small audience but high ratings suggests demand that isn't being reached yet,
+which makes it a growth opportunity.
+
+## Data
+
+Anime Recommendations Database (Kaggle, CooperUnion), downloaded from Kaggle and
+saved in `data/raw/`. The data comes from MyAnimeList.net.
+
+- `anime.csv`: one row per title (id, name, genre, type, episodes, average site rating, members)
+- `rating.csv`: one row per user–title pair (a rating from 1–10, or -1 for "watched but not rated")
+
+## Setup
+
+```{python}
+# Standard libraries for wrangling and plotting
+import os
+import html                      # decodes HTML codes like &#039; in titles
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# Chart colors: blue for normal bars, gray for context, orange to highlight
+BLUE, GRAY, ORANGE = "#257de0", "#9c9c9c", "#f47230"
+
+# Show more columns when printing DataFrames
+pd.set_option("display.max_columns", 20)
+
+# Make sure the output folders exist so the save steps don't fail
+os.makedirs("data/processed", exist_ok=True)
+os.makedirs("figures", exist_ok=True)
+```
+
+## 1. Load the data
+
+```{python}
+# Folder that holds the CSVs downloaded from Kaggle
+RAW = "data/raw"
+
+anime = pd.read_csv(os.path.join(RAW, "anime.csv"))
+
+# rating.csv has ~7.8M rows. Small integer types cut memory use
+# (int8 holds -1 to 10 easily; int32 is plenty for the IDs).
+ratings = pd.read_csv(
+    os.path.join(RAW, "rating.csv"),
+    dtype={"user_id": "int32", "anime_id": "int32", "rating": "int8"},
+)
+
+print("anime:", anime.shape)
+print("ratings:", ratings.shape)
+anime.head()
+```
+
+## 2. Explore and find data quality issues
+
+```{python}
+# Column types and non-null counts
+anime.info()
+```
+
+```{python}
+# Missing values per column in anime.csv
+anime.isna().sum()
+```
+
+```{python}
+# 'episodes' should be a number, but it is stored as text because of "Unknown"
+print("Episodes = 'Unknown':", (anime["episodes"] == "Unknown").sum())
+
+# Titles contain HTML codes (e.g. &#039; instead of an apostrophe)
+print("Names with HTML codes:", anime["name"].str.contains("&#|&quot;|&amp;", na=False).sum())
+
+# 'genre' packs several genres into one cell, e.g. "Action, Comedy, Drama"
+anime["genre"].head()
+```
+
+```{python}
+# Rating distribution. -1 means "watched but did not rate",
+# so it must NOT be averaged in as a real score.
+print(ratings["rating"].value_counts().sort_index())
+print("Share of -1 (watched, not rated):", round((ratings["rating"] == -1).mean(), 3))
+
+# Duplicate user–anime pairs
+print("Duplicate user/anime rows:", ratings.duplicated(subset=["user_id", "anime_id"]).sum())
+
+# Ratings that point to an anime_id not in anime.csv
+print("Orphan ratings:", (~ratings["anime_id"].isin(anime["anime_id"])).sum())
+```
+
+Issues found: Missing values: 62 titles have no genre, 25 have no type, and 230 have no site rating.
+- **Wrong data type:** `episodes` is stored as text because 340 titles list it as "Unknown".
+- **Messy text:** 290 titles contain HTML codes (e.g. `Gintama&#039;` instead of `Gintama'`).
+- **Multi-value column:** `genre` packs several genres into one cell, so it must be split before
+  genres can be compared.
+- **Placeholder values:** 1,476,496 ratings (18.9%) are -1, meaning "watched but not rated".
+  Averaging them as real scores would drag every rating down.
+- **Duplicates and orphans:** 7 duplicate user–anime ratings and 10 ratings for anime
+  that don't exist in `anime.csv`.
+
+## 3. Clean `anime.csv`
+
+```{python}
+# Remove any duplicate titles (one row per anime_id)
+anime = anime.drop_duplicates(subset="anime_id")
+
+# Decode HTML codes in titles: "Gintama&#039;" -> "Gintama'"
+anime["name"] = anime["name"].apply(lambda s: html.unescape(s) if isinstance(s, str) else s)
+
+# Turn "Unknown" episodes into missing values, then convert to a number.
+# Int64 (capital I) is pandas' integer type that allows missing values.
+anime["episodes"] = pd.to_numeric(
+    anime["episodes"].replace("Unknown", np.nan), errors="coerce"
+).astype("Int64")
+
+# Label missing type as "Unknown" instead of dropping the row
+anime["type"] = anime["type"].fillna("Unknown")
+
+# A title with no genre can't be used in a genre analysis, so drop it.
+n_no_genre = anime["genre"].isna().sum()
+anime = anime.dropna(subset=["genre"])
+print("Titles dropped for missing genre:", n_no_genre)
+
+# Split the genre string into a clean Python list:
+# "Action, Comedy" -> ["Action", "Comedy"]
+anime["genre_list"] = anime["genre"].str.split(",").apply(lambda lst: [g.strip() for g in lst])
+
+# Missing site 'rating' values are kept as NaN; they are skipped when averaging.
+anime[["name", "genre_list", "episodes", "rating", "members"]].head()
+```
+
+```{python}
+# Check that the cleaning worked
+print("Rows left:", len(anime))
+print("Episodes type:", anime["episodes"].dtype)
+print("Names still with HTML codes:", anime["name"].str.contains("&#|&quot;|&amp;", na=False).sum())
+```
+
+## 4. Clean `rating.csv`
+
+```{python}
+# Keep one rating per user per anime (removes the 7 duplicates)
+ratings = ratings.drop_duplicates(subset=["user_id", "anime_id"], keep="first")
+
+# Replace -1 with NaN. A float type is needed to hold NaN.
+# Each row still counts as a "watch", but no longer distorts the average.
+ratings["rating"] = ratings["rating"].astype("float32").where(ratings["rating"] != -1)
+
+# Drop ratings for anime that aren't in the cleaned anime table
+# (the 10 orphans, plus ratings for the 62 titles dropped for missing genre)
+orphans = ~ratings["anime_id"].isin(anime["anime_id"])
+print("Ratings dropped (no matching anime):", orphans.sum())
+ratings = ratings[~orphans]
+```
+
+```{python}
+# Check that the cleaning worked
+print("Rows left:", len(ratings))
+print("Duplicates left:", ratings.duplicated(subset=["user_id", "anime_id"]).sum())
+print("-1 values left:", (ratings["rating"] == -1).sum())
+print("Watched but not rated (now NaN):", ratings["rating"].isna().sum())
+print("Average real rating:", round(ratings["rating"].mean(), 2))
+```
+
+After cleaning, 7,813,610 ratings remain; 1,476,466 (18.9%) are "watched but not rated" and are excluded from averages. The average real rating is 7.81.
+
+## 5. Reshape and merge
+
+```{python}
+# Summarize user activity per anime:
+#   n_watched  = every row, including watched-but-not-rated
+#   n_rated    = rows with a real 1–10 score (count skips NaN)
+#   rating_sum = sum of real scores, used later for an exact genre average
+anime_users = (
+    ratings.groupby("anime_id")
+    .agg(
+        n_watched=("user_id", "size"),
+        n_rated=("rating", "count"),
+        rating_sum=("rating", "sum"),
+    )
+    .reset_index()
+)
+
+print("Anime with user activity:", len(anime_users))
+anime_users.head()
+```
+
+```{python}
+# explode(): one row per (anime, genre). A title tagged "Action, Comedy"
+# becomes two rows, so it counts toward both genres.
+genre_long = (
+    anime.explode("genre_list")
+    .rename(columns={"genre_list": "genre_name"})
+    .merge(anime_users, on="anime_id", how="left")
+)
+
+# Anime with no user ratings get 0 instead of NaN
+cols = ["n_watched", "n_rated", "rating_sum"]
+genre_long[cols] = genre_long[cols].fillna(0)
+
+# Check: the merge must not drop or add any titles
+assert genre_long["anime_id"].nunique() == anime["anime_id"].nunique()
+
+print("Rows before explode:", len(anime))
+print("Rows after explode:", len(genre_long))
+print("Number of genres:", genre_long["genre_name"].nunique())
+genre_long[["name", "genre_name", "members", "rating", "n_rated"]].head(8)
+```
+
+## 6. Build the genre summary table
+
+```{python}
+# Helper columns for a members-weighted site rating, so a big hit
+# counts more than an obscure title with 50 members.
+genre_long["site_rating_x_members"] = genre_long["rating"] * genre_long["members"]
+genre_long["members_with_rating"] = genre_long["members"].where(genre_long["rating"].notna())
+
+genre = (
+    genre_long.groupby("genre_name")
+    .agg(
+        n_titles=("anime_id", "nunique"),
+        total_members=("members", "sum"),        # popularity = total audience reach
+        median_members=("members", "median"),    # size of a typical title's audience
+        site_rx_m=("site_rating_x_members", "sum"),
+        site_m=("members_with_rating", "sum"),
+        user_rating_sum=("rating_sum", "sum"),
+        n_user_ratings=("n_rated", "sum"),
+        n_watched=("n_watched", "sum"),
+    )
+    .reset_index()
+)
+
+# Site rating, weighted by members
+genre["site_rating"] = genre["site_rx_m"] / genre["site_m"]
+
+# User rating = average of every individual 1–10 score in that genre.
+# (Total sum / total count, not an average of averages.)
+genre["user_rating"] = genre["user_rating_sum"] / genre["n_user_ratings"]
+
+# Share of watchers who bothered to rate (an engagement signal)
+genre["rate_share"] = genre["n_user_ratings"] / genre["n_watched"]
+
+# Drop the helper columns we no longer need
+genre = genre.drop(columns=["site_rx_m", "site_m", "user_rating_sum"])
+
+print("Genres before filter:", len(genre))
+genre.sort_values("n_titles").head(10)
+```
+
+```{python}
+# # Drop tiny genres: a genre with only a few titles can rank high or low by
+# chance. With a 20-title minimum, no genres were dropped (smallest: Yaoi, 39 titles).
+MIN_TITLES = 20
+genre = genre[genre["n_titles"] >= MIN_TITLES].copy()
+# Exclude the adult-content genre:
+genre = genre[genre["genre_name"] != "Hentai"].copy()
+print("Genres kept:", len(genre))
+
+genre.sort_values("total_members", ascending=False).round(3)
+```
+
+All 43 genres have at least 39 titles, so the 20-title minimum removed none. The adult-content
+genre was excluded, leaving 42 genres for the analysis.
+
+## 7. Results
+
+### Q1. Which genres are most popular vs. highest rated?
+
+```{python}
+fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+
+# Left: top 10 genres by total members (in millions)
+top_pop = genre.nlargest(10, "total_members").sort_values("total_members")
+axes[0].barh(top_pop["genre_name"], top_pop["total_members"] / 1e6, color=BLUE)
+axes[0].set_title("Top 10 genres by total members")
+axes[0].set_xlabel("Members (millions)")
+
+# Right: top 10 genres by average user rating
+top_rate = genre.nlargest(10, "user_rating").sort_values("user_rating")
+axes[1].barh(top_rate["genre_name"], top_rate["user_rating"], color=BLUE)
+axes[1].set_title("Top 10 genres by average user rating")
+axes[1].set_xlabel("Average rating (1–10)")
+# Zoom in so differences are visible (note the zoom in the write-up)
+axes[1].set_xlim(left=top_rate["user_rating"].min() - 0.3)
+
+# Remove the top and right borders for a cleaner look
+for ax in axes:
+    ax.spines[["top", "right"]].set_visible(False)
+
+plt.tight_layout()
+plt.savefig("figures/top10_popular_vs_rated.png", dpi=150)
+plt.show()
+```
+
+```{python}
+# Which genres appear on both top-10 lists?
+both = set(top_pop["genre_name"]) & set(top_rate["genre_name"])
+print("On BOTH top-10 lists:", sorted(both))
+print("Popular only:", sorted(set(top_pop["genre_name"]) - both))
+print("Highly rated only:", sorted(set(top_rate["genre_name"]) - both))
+```
+
+**Interpretation:** The most popular genres and the highest-rated genres are almost entirely
+different. Only **Drama** appears on both top-10 lists. The genres with the largest audiences
+(Comedy, Action, Romance, Fantasy) are broad, mainstream categories, while the highest-rated
+genres (Thriller, Police, Josei, Psychological, Samurai, Military) are narrower and more
+story-driven. Comedy alone has over 100 million members, yet none of the top-rated genres
+reach that scale. Note: the rating chart's x-axis starts near 7.6 to make the differences
+visible. The top-10 ratings are all fairly close (about 8.0–8.4).
+
+### Q2. Do popularity and rating move together?
+
+```{python}
+# Rank each genre on both measures (1 = best)
+genre["popularity_rank"] = genre["total_members"].rank(ascending=False).astype(int)
+genre["rating_rank"] = genre["user_rating"].rank(ascending=False).astype(int)
+
+# Positive gap = rated much better than its popularity suggests
+genre["rank_gap"] = genre["popularity_rank"] - genre["rating_rank"]
+
+# Spearman rank correlation, done by ranking first and then taking
+# the regular correlation. Near +1: popular genres are also the best-rated.
+# Near 0: no relationship. Negative: popular genres are rated lower.
+rho = genre["total_members"].rank().corr(genre["user_rating"].rank())
+print(f"Spearman correlation (members vs. user rating): {rho:.2f}")
+```
+
+```{python}
+# Genres rated much BETTER than their popularity suggests (biggest positive gaps)
+print("Rated better than their popularity suggests:")
+genre[["genre_name", "popularity_rank", "rating_rank", "rank_gap"]] \
+    .sort_values("rank_gap", ascending=False).head(8)
+```
+
+```{python}
+# Genres rated much WORSE than their popularity suggests (biggest negative gaps)
+print("Rated worse than their popularity suggests:")
+genre[["genre_name", "popularity_rank", "rating_rank", "rank_gap"]] \
+    .sort_values("rank_gap").head(8)
+```
+
+**Interpretation:** The Spearman rank correlation between genre popularity and average user
+rating is **0.05**, essentially zero. A genre's audience size tells us almost nothing about how
+much its viewers like it.
+
+The rank gaps show this clearly. **Comedy** is the #1 genre by members but ranks only #32 for
+rating, and **Romance** (#3 → #31) and **Action** (#2 → #22) follow the same pattern. In the
+other direction, **Josei** (#36 → #3), **Police** (#33 → #2), **Samurai** (#34 → #5), and
+**Thriller** (#24 → #1) are rated far better than their popularity suggests.
+
+*Note: "Josei" is anime aimed at adult women, and "Dementia" is MyAnimeList's label for
+surreal or experimental titles.*
+
+### Q3. Which genres are niche but loved?
+
+```{python}
+# Split at the median of each measure to make four segments
+pop_cut = genre["total_members"].median()
+rate_cut = genre["user_rating"].median()
+
+def quadrant(row):
+    """Label a genre by where it sits relative to both medians."""
+    popular = row["total_members"] >= pop_cut
+    loved = row["user_rating"] >= rate_cut
+    if popular and loved:
+        return "Popular & loved"
+    if popular:
+        return "Popular, less loved"
+    if loved:
+        return "Niche but loved"
+    return "Niche & less loved"
+
+genre["segment"] = genre.apply(quadrant, axis=1)
+genre["segment"].value_counts()
+```
+
+```{python}
+fig, ax = plt.subplots(figsize=(11, 8))
+
+# Niche-but-loved genres in orange, all others in gray
+colors = np.where(genre["segment"] == "Niche but loved", ORANGE, GRAY)
+ax.scatter(genre["total_members"], genre["user_rating"],
+           s=60, c=colors, edgecolors="white", linewidths=1.5)
+
+# Label the niche-but-loved genres, plus the 5 most popular and 3 lowest-rated
+# genres for context. Labeling all 42 makes the crowded right side unreadable.
+notable = set(genre.nlargest(5, "total_members")["genre_name"]) | \
+          set(genre.nsmallest(3, "user_rating")["genre_name"])
+for _, r in genre.iterrows():
+    if r["segment"] == "Niche but loved" or r["genre_name"] in notable:
+        ax.annotate(r["genre_name"], (r["total_members"], r["user_rating"]),
+                    xytext=(4, 4), textcoords="offset points", fontsize=8)
+
+# Name each quadrant in its corner
+ax.text(0.02, 0.98, "Niche but loved", transform=ax.transAxes,
+        va="top", ha="left", color=ORANGE, fontweight="bold")
+ax.text(0.98, 0.98, "Popular & loved", transform=ax.transAxes,
+        va="top", ha="right", color=GRAY, fontweight="bold")
+ax.text(0.02, 0.02, "Niche & less loved", transform=ax.transAxes,
+        va="bottom", ha="left", color=GRAY, fontweight="bold")
+ax.text(0.98, 0.02, "Popular, less loved", transform=ax.transAxes,
+        va="bottom", ha="right", color=GRAY, fontweight="bold")
+
+# Log scale because member counts range from hundreds of thousands to 100+ million
+ax.set_xscale("log")
+
+# Add some space above and below the dots so labels don't hit the corner text
+ax.set_ylim(genre["user_rating"].min() - 0.25, genre["user_rating"].max() + 0.2)
+
+# Dashed lines at the medians split the chart into four quadrants
+ax.axvline(pop_cut, color=GRAY, ls="--", lw=1)
+ax.axhline(rate_cut, color=GRAY, ls="--", lw=1)
+
+ax.set_xlabel("Total members (log scale)")
+ax.set_ylabel("Average user rating (1–10)")
+ax.set_title("Genre popularity vs. rating (orange = niche but loved)")
+ax.spines[["top", "right"]].set_visible(False)
+
+plt.tight_layout()
+plt.savefig("figures/popularity_vs_rating_quadrants.png", dpi=150)
+plt.show()
+```
+
+```{python}
+# The answer to the question, as a table
+niche_loved = (
+    genre[genre["segment"] == "Niche but loved"]
+    .sort_values("user_rating", ascending=False)
+    [["genre_name", "n_titles", "total_members", "user_rating", "site_rating", "rate_share"]]
+)
+niche_loved.round(3)
+```
+
+**Interpretation:** Splitting genres at the median audience size and median rating gives four
+segments. Twelve genres fall into **niche but loved**: Thriller, Police, Josei, Samurai,
+Military, Historical, Sports, Cars, Dementia, Space, Music, and Parody.
+
+**Thriller** is the standout. It has the highest average rating of any genre (8.38) but about
+10 million members, roughly a tenth of Comedy's audience. Police, Josei, and Samurai follow the
+same pattern: small audiences that rate them above 8.0. Their viewers are also engaged: about
+80–85% of people who watch these genres leave a rating.
+
+Military and Historical sit just below the popularity median, so they are "niche" only by a
+small margin. The clearest underserved genres are Thriller, Police, Josei, and Samurai.
+
+### Q4. Do the results hold with the site rating?
+
+```{python}
+# Repeat the niche-but-loved test using the site's member-weighted rating.
+# If the same genres appear, the finding doesn't depend on which rating we use.
+site_cut = genre["site_rating"].median()
+niche_site = set(genre.loc[(genre["total_members"] < pop_cut) &
+                           (genre["site_rating"] >= site_cut), "genre_name"])
+niche_user = set(niche_loved["genre_name"])
+
+print("Niche & loved under BOTH ratings:", sorted(niche_user & niche_site))
+print("Only under user rating:", sorted(niche_user - niche_site))
+print("Only under site rating:", sorted(niche_site - niche_user))
+
+# How closely do the two ratings agree across all genres?
+r_sites = genre["user_rating"].rank().corr(genre["site_rating"].rank())
+print(f"\nRank correlation between user rating and site rating: {r_sites:.2f}")
+```
+
+**Interpretation:** The results are stable. When the niche-but-loved test is repeated with
+the site's member-weighted rating instead of user ratings, **11 of the 12 genres** remain
+niche but loved, and no new genres appear. Only **Music** drops out, because its site
+rating (7.70) falls just below the median. The two ratings rank genres almost identically
+(rank correlation **0.98**), so the conclusions don't depend on which rating is used.
+
+## 8. Save cleaned outputs
+
+```{python}
+# Save small processed files so the repo has results without the 107 MB raw file
+genre.to_csv("data/processed/genre_summary.csv", index=False)
+anime.drop(columns=["genre_list"]).to_csv("data/processed/anime_clean.csv", index=False)
+print("Saved:", os.listdir("data/processed"))
+print("Figures:", os.listdir("figures"))
+```
+
+## Conclusion
+
+The most popular anime genres are **not** the best-rated ones. Across 42 genres, audience
+size and average rating are essentially unrelated (Spearman correlation **0.05**), and only
+**Drama** appears on both the top-10 popularity and top-10 rating lists. Mass-market genres
+like Comedy, Action, and Romance draw the largest audiences but rank in the bottom half for
+ratings. Smaller, story-driven genres score the highest: **Thriller, Police, Josei, and
+Samurai**. Twelve genres are "niche but loved," and that result holds when we switch to the
+site's own rating (11 of 12 genres unchanged; rank correlation 0.98 between the two ratings).
+
+## Recommendations
+
+- **Promote niche-but-loved genres to new audiences.** Thriller has the highest rating of any
+  genre (8.38) with about a tenth of Comedy's audience. Recommendation features, curated
+  collections, or targeted ads could convert more viewers to genres they're likely to enjoy.
+- **Use ratings, not just popularity, when deciding what to license or produce.** Audience
+  size alone would steer investment toward Comedy and Action, missing the genres viewers
+  rate most highly.
+- **Look into why popular genres rate lower.** Comedy, Romance, and Action have huge
+  audiences but middling ratings. Pairing them with high-rated elements (e.g. Thriller or
+  Psychological storylines) may improve satisfaction among the largest viewer groups.
+
+## Limitations
+
+- The users are MyAnimeList members only, who may be more dedicated fans than typical viewers.
+- The data is a snapshot from several years ago and may not reflect current tastes.
+- Titles with several genres count toward each one, so genre totals overlap.
+- `members` counts people who added a title to their list, not completed views.
+- 18.9% of user entries were "watched but not rated" and were excluded from rating averages.
+- The adult-content genre was excluded, and the median cutoffs used to define "niche" and
+  "loved" are judgment calls. Genres near a cutoff (e.g. Military, Historical) could fall
+  on either side.
